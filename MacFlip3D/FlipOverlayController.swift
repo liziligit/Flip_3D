@@ -43,7 +43,7 @@ final class FlipOverlayController: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         self.panel = panel
         flipView = view
-        view.present(windows: windows, selectedIndex: selectedIndex, reduceMotion: reduceMotion)
+        view.present(windows: windows, selectedIndex: selectedIndex, reduceMotion: reduceMotion, screenSize: screen.frame.size)
     }
 
     func updateSelection(_ index: Int, reduceMotion: Bool) {
@@ -119,6 +119,8 @@ final class FlipView: NSView {
     private var cardLayers: [CALayer] = []
     private var windows: [WindowDescriptor] = []
     private var selectedIndex = 0
+    private var screenSize: CGSize = .zero
+    private var imageLayers: [CALayer] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -171,14 +173,15 @@ final class FlipView: NSView {
         layoutCards(animated: false)
     }
 
-    func present(windows: [WindowDescriptor], selectedIndex: Int, reduceMotion: Bool) {
+    func present(windows: [WindowDescriptor], selectedIndex: Int, reduceMotion: Bool, screenSize: CGSize) {
         self.windows = windows
         self.selectedIndex = selectedIndex
+        self.screenSize = screenSize
         cardLayers.forEach { $0.removeFromSuperlayer() }
-        cardLayers = windows.enumerated().map { index, window in
+        cardLayers = []
+        imageLayers = []
+        for (index, window) in windows.enumerated() {
             let card = CALayer()
-            card.contents = window.thumbnail
-            card.contentsGravity = .resizeAspect
             card.backgroundColor = NSColor.windowBackgroundColor.cgColor
             card.cornerRadius = 14
             card.masksToBounds = false
@@ -190,8 +193,18 @@ final class FlipView: NSView {
             card.borderColor = index == selectedIndex
                 ? NSColor.controlAccentColor.cgColor
                 : NSColor.white.withAlphaComponent(0.25).cgColor
+
+            let imageLayer = CALayer()
+            imageLayer.contents = window.thumbnail
+            imageLayer.contentsGravity = .resizeAspect
+            imageLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+            imageLayer.cornerRadius = 14
+            imageLayer.masksToBounds = true
+            card.addSublayer(imageLayer)
+
             sceneLayer.addSublayer(card)
-            return card
+            cardLayers.append(card)
+            imageLayers.append(imageLayer)
         }
         updateLabels()
         layoutSubtreeIfNeeded()
@@ -234,16 +247,10 @@ final class FlipView: NSView {
         }, completionHandler: completion)
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        let point = layer?.convert(event.locationInWindow, from: nil) ?? .zero
-        if let index = cardLayers.lastIndex(where: { $0.presentation()?.frame.contains(point) == true || $0.frame.contains(point) }) {
-            onSelect?(index)
-        }
-    }
-
     override func mouseDown(with event: NSEvent) {
         let point = layer?.convert(event.locationInWindow, from: nil) ?? .zero
-        if let index = cardLayers.lastIndex(where: { $0.presentation()?.frame.contains(point) == true || $0.frame.contains(point) }) {
+        // 仅点击时前置窗口；鼠标悬停不再触发切换
+        if let index = cardLayers.lastIndex(where: { ($0.presentation()?.frame.contains(point) ?? false) || $0.frame.contains(point) }) {
             onConfirm?(index)
         }
     }
@@ -258,16 +265,15 @@ final class FlipView: NSView {
         if event.keyCode == 53 { onCancel?() }
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .inVisibleRect], owner: self))
-    }
-
     private func layoutCards(animated: Bool) {
         guard !cardLayers.isEmpty, sceneLayer.bounds.width > 0 else { return }
-        let baseWidth = min(sceneLayer.bounds.width * 0.58, 650)
-        let baseHeight = min(sceneLayer.bounds.height * 0.62, 420)
+        let maxCardWidth = min(sceneLayer.bounds.width * 0.58, 650)
+        let maxCardHeight = min(sceneLayer.bounds.height * 0.62, 420)
+        // 以屏幕尺寸为参考确定统一缩放比例：全屏窗口卡片填满最大卡片区，
+        // 非全屏（较小）窗口按同一比例缩小，从而真实反映各窗口的尺寸差异。
+        let refWidth = max(screenSize.width, 1)
+        let refHeight = max(screenSize.height, 1)
+        let uniformScale = min(maxCardWidth / refWidth, maxCardHeight / refHeight)
         let center = CGPoint(x: sceneLayer.bounds.midX, y: sceneLayer.bounds.midY + 25)
 
         CATransaction.begin()
@@ -276,16 +282,21 @@ final class FlipView: NSView {
         for (index, card) in cardLayers.enumerated() {
             let relative = wrappedDistance(from: selectedIndex, to: index, count: cardLayers.count)
             let depth = CGFloat(abs(relative))
-            let scale = max(0.62, 1 - depth * 0.085)
+            let depthScale = max(0.62, 1 - depth * 0.085)
             let x = center.x + CGFloat(relative) * min(92, sceneLayer.bounds.width * 0.095)
             let y = center.y + depth * 16
-            card.bounds = CGRect(x: 0, y: 0, width: baseWidth, height: baseHeight)
+            let cardWidth = max(1, windows[index].frame.width * uniformScale)
+            let cardHeight = max(1, windows[index].frame.height * uniformScale)
+            card.bounds = CGRect(x: 0, y: 0, width: cardWidth, height: cardHeight)
             card.position = CGPoint(x: x, y: y)
+            if imageLayers.indices.contains(index) {
+                imageLayers[index].frame = card.bounds
+            }
             var transform = CATransform3DIdentity
             transform.m34 = -1 / 1000
             transform = CATransform3DTranslate(transform, 0, 0, -depth * 105)
             transform = CATransform3DRotate(transform, CGFloat(relative) * -0.055, 0, 1, 0)
-            transform = CATransform3DScale(transform, scale, scale, 1)
+            transform = CATransform3DScale(transform, depthScale, depthScale, 1)
             card.transform = transform
             card.zPosition = CGFloat(cardLayers.count - abs(relative))
             card.opacity = depth > 7 ? 0 : Float(max(0.25, 1 - depth * 0.1))

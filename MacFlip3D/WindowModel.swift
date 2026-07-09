@@ -49,35 +49,49 @@ final class ScreenCaptureWindowProvider: WindowProviding {
         }
         logger.info("检测到候选窗口：\(candidates.count)")
 
-        var result: [WindowDescriptor] = []
-        for window in candidates.prefix(30) {
-            guard let app = window.owningApplication else { continue }
-            let configuration = SCStreamConfiguration()
-            let maxWidth: CGFloat = 900
-            let scale = min(1, maxWidth / max(window.frame.width, 1))
-            configuration.width = max(1, Int(window.frame.width * scale * 2))
-            configuration.height = max(1, Int(window.frame.height * scale * 2))
-            configuration.showsCursor = false
-            configuration.captureResolution = .best
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            let image = (try? await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: configuration
-            )) ?? fallbackThumbnail()
-            let title = window.title.flatMap { $0.isEmpty ? nil : $0 } ?? app.applicationName
-            result.append(WindowDescriptor(
-                id: window.windowID,
-                processID: app.processID,
-                applicationName: app.applicationName,
-                title: title,
-                frame: window.frame,
-                thumbnail: image
-            ))
+        // 并发抓取各窗口缩略图，取代原先的串行循环，显著缩短载入时间。
+        let targets = Array(candidates.prefix(30))
+        let results: [WindowDescriptor] = await withTaskGroup(of: (Int, WindowDescriptor?).self) { [weak self] group in
+            for (index, window) in targets.enumerated() {
+                guard let app = window.owningApplication else { continue }
+                group.addTask { [weak self] in
+                    guard let self else { return (index, nil) }
+                    let configuration = SCStreamConfiguration()
+                    let maxWidth: CGFloat = 900
+                    let scale = min(1, maxWidth / max(window.frame.width, 1))
+                    configuration.width = max(1, Int(window.frame.width * scale * 2))
+                    configuration.height = max(1, Int(window.frame.height * scale * 2))
+                    configuration.showsCursor = false
+                    configuration.captureResolution = .best
+                    let filter = SCContentFilter(desktopIndependentWindow: window)
+                    let captured = (try? await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )) ?? self.fallbackThumbnail()
+                    // 裁掉缩略图四周的透明边，确保窗口内容铺满整张 CGImage，
+                    // 避免小窗口预览时内容偏在卡片左上角。
+                    let image = self.trimmingTransparentInsets(captured)
+                    let title = window.title.flatMap { $0.isEmpty ? nil : $0 } ?? app.applicationName
+                    return (index, WindowDescriptor(
+                        id: window.windowID,
+                        processID: app.processID,
+                        applicationName: app.applicationName,
+                        title: title,
+                        frame: window.frame,
+                        thumbnail: image
+                    ))
+                }
+            }
+            var map: [Int: WindowDescriptor] = [:]
+            for await (index, descriptor) in group {
+                if let descriptor { map[index] = descriptor }
+            }
+            return targets.indices.compactMap { map[$0] }
         }
 
-        guard !result.isEmpty else { throw WindowProviderError.noWindows }
-        logger.info("成功生成缩略图：\(result.count)")
-        return result
+        guard !results.isEmpty else { throw WindowProviderError.noWindows }
+        logger.info("成功生成缩略图：\(results.count)")
+        return results
     }
 
     private func fallbackThumbnail() -> CGImage {
@@ -88,6 +102,59 @@ final class ScreenCaptureWindowProvider: WindowProviding {
         context.setFillColor(NSColor.windowBackgroundColor.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: 640, height: 400))
         return context.makeImage()!
+    }
+
+    /// 裁剪 CGImage 四周的透明像素，返回仅含实际内容区域的子图。
+    /// 用于消除小窗口缩略图边缘的透明留白，使内容铺满整张图。
+    /// 为降低开销，先降采样到 256px 扫描边界，再映射回原图裁剪。
+    private func trimmingTransparentInsets(_ image: CGImage) -> CGImage {
+        let ow = image.width
+        let oh = image.height
+        guard ow > 1, oh > 1 else { return image }
+
+        let maxDim: CGFloat = 256
+        let s = min(1, maxDim / max(CGFloat(ow), CGFloat(oh)))
+        let sw = max(1, Int(CGFloat(ow) * s))
+        let sh = max(1, Int(CGFloat(oh) * s))
+        let bytesPerPixel = 4
+        var pixels = [UInt8](repeating: 0, count: sw * sh * bytesPerPixel)
+        guard let context = CGContext(data: &pixels,
+                                      width: sw,
+                                      height: sh,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: sw * bytesPerPixel,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+
+        let threshold: UInt8 = 8
+        var minX = sw
+        var minY = sh
+        var maxX = 0
+        var maxY = 0
+        var found = false
+        for y in 0..<sh {
+            let rowBase = y * sw
+            for x in 0..<sw {
+                if pixels[(rowBase + x) * bytesPerPixel + 3] > threshold {
+                    if !found { found = true }
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard found, maxX > minX, maxY > minY else { return image }
+
+        let invS = 1 / s
+        let cropX = max(0, Int(CGFloat(minX) * invS))
+        let cropY = max(0, Int(CGFloat(minY) * invS))
+        let cropW = min(ow - cropX, Int(CGFloat(maxX - minX + 1) * invS) + 1)
+        let cropH = min(oh - cropY, Int(CGFloat(maxY - minY + 1) * invS) + 1)
+        let cropRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
+        return image.cropping(to: cropRect) ?? image
     }
 }
 

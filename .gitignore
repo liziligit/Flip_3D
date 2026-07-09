@@ -26,3 +26,6 @@ Package.resolved
 # CocoaPods / Carthage
 Pods/
 Carthage/Build/
+
+# WorkBuddy
+.workbuddy/
